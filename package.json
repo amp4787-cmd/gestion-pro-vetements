@@ -1,3 +1,4 @@
+
 {
   "name": "gestion-pro-vetements",
   "version": "1.2.0",
@@ -20,6 +21,7 @@
     "react-native-url-polyfill": "^2.0.0"
   },
   "devDependencies": {
-    "@babel/core": "^7.25.2"
+    "@babel/core": "^7.25.2",
+    "babel-preset-expo": "~54.0.10"
   }
 }
