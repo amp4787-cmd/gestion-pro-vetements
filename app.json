@@ -1,0 +1,19 @@
+{
+  "expo": {
+    "name": "Gestion Pro V\u00eatements",
+    "slug": "gestion-pro-vetements",
+    "version": "1.2.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "fr.gestionpro.vetements"
+    },
+    "android": {
+      "package": "fr.gestionpro.vetements"
+    },
+    "plugins": [
+      "expo-document-picker"
+    ]
+  }
+}
