@@ -96,24 +96,6 @@ export default function App(){
   }catch(e){setSyncState('Échec de synchronisation');Alert.alert('Synchronisation impossible',e.message||String(e));}
   finally{setSyncBusy(false);}
  };
-     if(readError)throw readError;
-   const localStamp=Number(await AsyncStorage.getItem(STORE+'_updated')||0);
-   const remoteStamp=remote?.updated_at?new Date(remote.updated_at).getTime():0;
-   if(remote && remoteStamp>localStamp){
-     setDb({...blank,...remote.payload});
-     await AsyncStorage.setItem(STORE+'_updated',String(remoteStamp));
-     setLastCloudUpdate(remote.updated_at);
-     setSyncState('Données cloud récupérées');
-   } else {
-     const now=new Date().toISOString();
-     const {error:writeError}=await supabase.from('business_data').upsert({user_id:session.user.id,payload:db,updated_at:now},{onConflict:'user_id'});
-     if(writeError)throw writeError;
-     const stamp=Date.now();await AsyncStorage.setItem(STORE+'_updated',String(stamp));
-     setLastCloudUpdate(now);setSyncState('Sauvegarde cloud effectuée');
-   }
-  }catch(e){setSyncState('Échec de synchronisation');Alert.alert('Synchronisation impossible',e.message||String(e));}
-  finally{setSyncBusy(false);}
- };
 
  const products=db.products;
  const revenue=db.sales.reduce((s,x)=>s+x.qty*x.price,0);
@@ -154,77 +136,85 @@ export default function App(){
   const keys=type==='ventes'?['date','product','brand','size','color','qty','price','cost','fees']:['date','product','brand','size','color','qty','cost','supplier'];
   exportFile(type+'.csv',[header.join(';'),...rows.map(r=>keys.map(k=>csv(r[k])).join(';'))].join('\n'));
  };
- const importData=async()=>{
+   const importData=async()=>{
   try{
-   const picked=await DocumentPicker.getDocumentAsync({type:['text/csv','text/comma-separated-values','application/json','text/plain'],copyToCacheDirectory:true});
+   const picked=await DocumentPicker.getDocumentAsync({type:['text/csv','text/comma-separated-values','application/json','text/plain','application/octet-stream'],copyToCacheDirectory:true});
    if(picked.canceled||!picked.assets?.length)return;
    const asset=picked.assets[0];
-   const content=await FileSystem.readAsStringAsync(asset.uri);
-   if(asset.name.toLowerCase().endsWith('.json')||content.trim().startsWith('{')){
+   const content=await FileSystem.readAsStringAsync(asset.uri,{encoding:FileSystem.EncodingType.UTF8});
+   const filename=(asset.name||'').toLowerCase();
+   if(filename.endsWith('.json')||content.trim().startsWith('{')){
     const parsed=JSON.parse(content);
-    if(!parsed||!Array.isArray(parsed.products)||!Array.isArray(parsed.sales)||!Array.isArray(parsed.purchases))throw Error('Sauvegarde JSON non reconnue.');
-    Alert.alert('Restaurer la sauvegarde ?',`Articles : ${parsed.products.length}\nVentes : ${parsed.sales.length}\nAchats : ${parsed.purchases.length}\n\nLes données actuelles seront remplacées.`,[{text:'Annuler',style:'cancel'},{text:'Restaurer',onPress:()=>setDb({...blank,...parsed,expenses:Array.isArray(parsed.expenses)?parsed.expenses:[]})}]);
-    return;
+    const looksLikeBackup=parsed&&typeof parsed==='object'&&['products','sales','purchases','expenses'].some(k=>Array.isArray(parsed[k]));
+    if(looksLikeBackup){
+     Alert.alert('Restaurer la sauvegarde ?','Les données actuelles seront remplacées par cette sauvegarde.',[
+      {text:'Annuler',style:'cancel'},
+      {text:'Restaurer',onPress:()=>setDb({products:Array.isArray(parsed.products)?parsed.products:[],sales:Array.isArray(parsed.sales)?parsed.sales:[],purchases:Array.isArray(parsed.purchases)?parsed.purchases:[],expenses:Array.isArray(parsed.expenses)?parsed.expenses:[]})}
+     ]);
+     return;
+    }
+    throw Error('Ce fichier JSON ne contient pas une sauvegarde Gestion Pro reconnue.');
    }
    const rows=parseCSV(content);
    if(!rows.length)throw Error('Le fichier CSV est vide ou ne contient aucune ligne.');
-   const norm=o=>{const z={};Object.entries(o).forEach(([k,v])=>{const key=String(k).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/[\s-]+/g,'_');z[key]=v;});return z;};
-   const get=(r,names)=>{for(const k of names){if(r[k]!==undefined&&String(r[k]).trim()!=='')return r[k];}return '';};
-   const num=v=>{let x=String(v??'0').replace(/[€\s]/g,'').replace(/\.(?=\d{3}(?:\D|$))/g,'').replace(',','.').replace(/[^0-9.-]/g,'');return Number(x)||0;};
-   const clean=rows.map(norm);
-   const first=clean[0];
-   const headers=Object.keys(first);
-   const hasSale=headers.some(k=>['prix_vente','price','prix','prix_de_vente'].includes(k));
-    const hasPurchase=headers.some(k=>['cout_unitaire','cout_achat','cost','prix_achat','fournisseur','supplier'].includes(k));
-       const hasStock=headers.some(k=>['stock','quantite_stock','quantite_en_stock','prix_achat','prix_d_achat'].includes(k));
-   const explicitType=String(get(first,['type','operation','categorie'])).toLowerCase();
-   let kind=hasSale?'ventes':(hasPurchase&&!hasStock?'achats':(hasStock?'stock':''));
-   if(explicitType.includes('vente'))kind='ventes';
-   if(explicitType.includes('achat'))kind='achats';
-   if(explicitType.includes('stock')||explicitType.includes('article'))kind='stock';
-   if(!kind){
-    Alert.alert('Type de fichier non reconnu','Le CSV doit contenir des colonnes permettant d’identifier les ventes, les achats ou le stock. Vérifie les en-têtes puis réessaie.');
-    return;
+   const normKey=k=>String(k||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]/g,'');
+   const get=(r,names)=>{for(const name of names){const key=normKey(name);const found=Object.keys(r).find(k=>normKey(k)===key);if(found&&String(r[found]??'').trim()!=='')return r[found];}return '';};
+   const has=(names)=>rows.some(r=>names.some(name=>Object.keys(r).some(k=>normKey(k)===normKey(name))));
+   const hasSalePrice=has(['prix_vente','prix vente','price','sale_price','prix']);
+   const hasPurchaseClue=has(['fournisseur','supplier','cout_unitaire','coût unitaire','purchase_cost']);
+   const hasStockClue=has(['stock','stock_actuel','quantite_stock','quantity_stock','prix_achat','buy','prix_vente_conseille']);
+   const type=hasSalePrice?'sales':(hasPurchaseClue?'purchases':(hasStockClue?'products':'unknown'));
+   if(type==='unknown')throw Error('Type de fichier non reconnu. Ajoute des colonnes explicites : prix_vente pour les ventes, fournisseur ou cout_unitaire pour les achats, ou stock/prix_achat pour le stock.');
+   const valid=rows.map(r=>{
+    const product=String(get(r,['produit','product','nom','article','vetement','vêtement'])).trim();
+    const qty=n(get(r,['quantite','quantité','qty','quantity','stock','stock_actuel']));
+    const date=String(get(r,['date','date_vente','date_achat'])||dateNow()).trim();
+    const brand=String(get(r,['marque','brand'])).trim();
+    const size=String(get(r,['taille','size'])).trim();
+    const color=String(get(r,['couleur','color'])).trim();
+    const buyPrice=n(get(r,['cout_achat','coût_achat','cout_unitaire','prix_achat','buy','cost']));
+    const sellPrice=n(get(r,['prix_vente','sale_price','price','prix']));
+    const fees=n(get(r,['frais','fees','frais_vente']));
+    const supplier=String(get(r,['fournisseur','supplier'])).trim();
+    return {product,qty,date,brand,size,color,buyPrice,sellPrice,fees,supplier};
+   }).filter(x=>x.product&&x.qty>0);
+   if(!valid.length)throw Error('Aucune ligne valide. Vérifie les colonnes produit/nom et quantite.');
+   const label=type==='sales'?'ventes':type==='purchases'?'achats':'articles de stock';
+   if(type==='sales'){
+    const needed={};
+    valid.forEach(x=>{const key=[x.product.toLowerCase(),x.size.toLowerCase(),x.color.toLowerCase()].join('|');needed[key]=(needed[key]||0)+x.qty;});
+    const shortage=Object.entries(needed).find(([key,qty])=>{const [name,size,color]=key.split('|');const p=db.products.find(item=>String(item.name).trim().toLowerCase()===name&&String(item.size||'').toLowerCase()===size&&String(item.color||'').toLowerCase()===color);return !p||p.qty<qty;});
+    if(shortage){Alert.alert('Stock insuffisant','Les ventes importées dépassent le stock disponible pour au moins un article. Importe d’abord le stock ou les achats correspondants.');return;}
    }
-   const mapped=clean.map(r=>({
-    date:String(get(r,['date','jour'])||dateNow()).slice(0,10),
-    product:String(get(r,['produit','product','nom','article','vetement','vêtement'])||'Vêtement importé').trim(),
-    brand:String(get(r,['marque','brand'])||'').trim(),
-    size:String(get(r,['taille','size'])||'').trim(),
-    color:String(get(r,['couleur','color'])||'').trim(),
-    qty:num(get(r,['quantite','quantité','qty','stock','quantite_stock','quantite_en_stock'])),
-    price:num(get(r,['prix_vente','prix_de_vente','price','prix'])),
-    cost:num(get(r,['cout_achat','cout_unitaire','prix_achat','prix_d_achat','cost'])),
-    fees:num(get(r,['frais','fees','frais_vente'])),
-    supplier:String(get(r,['fournisseur','supplier'])||'').trim(),
-    category:String(get(r,['categorie','category'])||'Autre').trim(),
-    season:String(get(r,['saison','season'])||'').trim()
-   })).filter(x=>x.product&&x.qty>0);
-   if(!mapped.length)throw Error('Aucune ligne valide. Vérifie les colonnes produit et quantité.');
-   const label=kind==='ventes'?'ventes':kind==='achats'?'achats':'articles de stock';
-   Alert.alert(`Importer ${mapped.length} ${label} ?`,'Les données seront ajoutées aux données existantes.',[
+   const confirmImport=()=>setDb(current=>{
+    const next={...current,products:[...current.products],sales:[...current.sales],purchases:[...current.purchases],expenses:[...current.expenses]};
+    valid.forEach(x=>{
+     let product=next.products.find(p=>String(p.name).trim().toLowerCase()===x.product.toLowerCase()&&String(p.size||'').toLowerCase()===x.size.toLowerCase()&&String(p.color||'').toLowerCase()===x.color.toLowerCase());
+     if(!product){product={id:id(),name:x.product,brand:x.brand,size:x.size,color:x.color,category:'Autre',season:season(x.date),qty:0,buy:x.buyPrice,sell:x.sellPrice,supplier:x.supplier};next.products.push(product);}
+     if(type==='products'){
+      product.qty+=x.qty;
+      if(x.buyPrice>0)product.buy=x.buyPrice;
+      if(x.sellPrice>0)product.sell=x.sellPrice;
+      if(x.brand)product.brand=x.brand;
+      if(x.supplier)product.supplier=x.supplier;
+     }else if(type==='purchases'){
+      product.qty+=x.qty;
+      if(x.buyPrice>0)product.buy=x.buyPrice;
+      next.purchases.unshift({id:id(),date:x.date,productId:product.id,product:product.name,brand:product.brand,size:product.size,color:product.color,qty:x.qty,cost:x.buyPrice||product.buy||0,supplier:x.supplier,total:x.qty*(x.buyPrice||product.buy||0)});
+     }else{
+      product.qty-=x.qty;
+      next.sales.unshift({id:id(),date:x.date,productId:product.id,product:product.name,brand:product.brand,size:product.size,color:product.color,qty:x.qty,price:x.sellPrice,cost:x.buyPrice||product.buy||0,fees:x.fees});
+     }
+    });
+    return next;
+   });
+   Alert.alert(`${valid.length} ligne(s) détectée(s)`,`Le fichier a été reconnu comme ${label}. Confirmer l’importation ?`,[
     {text:'Annuler',style:'cancel'},
-    {text:'Importer',onPress:()=>setDb(d=>{
-     let ps=[...d.products],sales=[...d.sales],purchases=[...d.purchases];
-     const findOrCreate=x=>{let p=ps.find(p=>p.name.toLowerCase()===x.product.toLowerCase()&&String(p.size||'')===x.size&&String(p.color||'')===x.color);if(!p){p={id:id(),name:x.product,brand:x.brand,size:x.size,color:x.color,qty:0,buy:x.cost,sell:x.price,category:x.category,season:x.season||season(x.date),supplier:x.supplier};ps.push(p);}return p;};
-     mapped.forEach(x=>{
-      const p=findOrCreate(x);
-      if(kind==='ventes'){
-       sales.unshift({id:id(),date:x.date,productId:p.id,product:x.product,brand:x.brand||p.brand,size:x.size,color:x.color,qty:x.qty,price:x.price,cost:x.cost||p.buy,fees:x.fees});
-       p.qty=Math.max(0,(Number(p.qty)||0)-x.qty);
-      }else if(kind==='achats'){
-       purchases.unshift({id:id(),date:x.date,productId:p.id,product:x.product,brand:x.brand||p.brand,size:x.size,color:x.color,qty:x.qty,cost:x.cost,supplier:x.supplier,total:x.qty*x.cost});
-       p.qty=(Number(p.qty)||0)+x.qty;if(x.cost>0)p.buy=x.cost;
-      }else{
-       p.qty=x.qty;if(x.cost>0)p.buy=x.cost;if(x.price>0)p.sell=x.price;if(x.brand)p.brand=x.brand;if(x.category)p.category=x.category;if(x.season)p.season=x.season;if(x.supplier)p.supplier=x.supplier;
-      }
-     });
-     return {...d,products:ps,sales,purchases};
-    })}
+    {text:'Importer',onPress:confirmImport}
    ]);
   }catch(e){Alert.alert('Import impossible',String(e.message||e));}
  };
- const Field=({label,value,onChange,keyboard='default',placeholder})=><View style={s.field}><Text style={s.label}>{label}</Text><TextInput style={s.input} value={String(value??'')} onChangeText={onChange} keyboardType={keyboard} placeholder={placeholder||label} placeholderTextColor="#738198"/></View>;
+ const Field=({label,value,onChange,keyboard='default',placeholder})=><View style={s.field}><Text style={s.label}>{label}</Text><TextInput style={s.input} value={String(value??'')} onChangeText={onChange} keyboardType={keyboard} placeholder={placeholder||label} placeholderTextColor="#8C7A4A"/></View>;
  const Btn=({title,onPress,secondary=false})=><TouchableOpacity style={[s.btn,secondary&&s.btn2]} onPress={onPress}><Text style={s.btnText}>{title}</Text></TouchableOpacity>;
  const Card=({label,value,sub})=><View style={s.card}><Text style={s.muted}>{label}</Text><Text style={s.metric}>{value}</Text>{sub?<Text style={s.good}>{sub}</Text>:null}</View>;
  const Row=({title,detail,amount})=><View style={s.row}><View style={{flex:1}}><Text style={s.rowTitle}>{title}</Text><Text style={s.muted}>{detail}</Text></View>{amount!==undefined?<Text style={s.amount}>{eur(amount)}</Text>:null}</View>;
@@ -242,5 +232,5 @@ export default function App(){
  </ScrollView><View style={s.nav}>{['Accueil','Ventes','Stock','Achats','Analyse','Données'].map((t,i)=><TouchableOpacity key={t} onPress={()=>setTab(t)} style={s.navItem}><Text style={[s.navIcon,tab===t&&s.navSel]}>{['⌂','↗','▦','＋','◷','⇧'][i]}</Text><Text style={[s.navLabel,tab===t&&s.navSel]}>{t}</Text></TouchableOpacity>)}</View></SafeAreaView>;
 }
 const s=StyleSheet.create({
- root:{flex:1,backgroundColor:'#090909'},accountText:{color:'#F3E7C0',fontSize:12,marginVertical:8},header:{paddingHorizontal:18,paddingTop:10,paddingBottom:14,flexDirection:'row',justifyContent:'space-between',alignItems:'center',borderBottomWidth:1,borderColor:'#29364A'},brand:{color:'#D4AF37',fontSize:13,fontWeight:'900',letterSpacing:2},muted:{color:'#94A3B8',fontSize:11},online:{flexDirection:'row',alignItems:'center',gap:6},dot:{width:7,height:7,borderRadius:5,backgroundColor:'#4ADE80'},content:{padding:16,paddingBottom:24},title:{color:'#F8FAFC',fontSize:25,fontWeight:'800',marginBottom:16},grid:{flexDirection:'row',flexWrap:'wrap',gap:9,marginBottom:14},card:{width:'48%',flexGrow:1,backgroundColor:'#171717',borderRadius:14,padding:13,minHeight:96,justifyContent:'space-between'},metric:{color:'#F8FAFC',fontSize:19,fontWeight:'800',marginTop:8},good:{color:'#4ADE80',fontSize:10,marginTop:4},section:{backgroundColor:'#171717',padding:14,borderRadius:14,marginBottom:12},sectionTitle:{color:'#F3E7C0',fontSize:14,fontWeight:'800',marginBottom:11},row:{flexDirection:'row',alignItems:'center',paddingVertical:10,borderTopWidth:1,borderColor:'#302817'},rowTitle:{color:'#F1F5F9',fontSize:12,fontWeight:'700',marginBottom:4},amount:{color:'#D4AF37',fontSize:12,fontWeight:'800',marginLeft:8},field:{marginBottom:11,flex:1},label:{color:'#AAB7C9',fontSize:11,marginBottom:5},input:{backgroundColor:'#0D0D0D',borderWidth:1,borderColor:'#514321',borderRadius:9,color:'#F8FAFC',paddingHorizontal:11,paddingVertical:10,fontSize:13},two:{flexDirection:'row',gap:10},btn:{backgroundColor:'#B88A20',padding:13,borderRadius:10,alignItems:'center',marginTop:6},btn2:{backgroundColor:'#302817'},btnText:{color:'#FFF',fontWeight:'800',fontSize:12},chip:{paddingHorizontal:11,paddingVertical:9,backgroundColor:'#0D0D0D',borderRadius:18,marginRight:7,borderWidth:1,borderColor:'#302817',marginBottom:5},active:{backgroundColor:'#4A3A13',borderColor:'#D4AF37'},chipText:{color:'#F3E7C0',fontSize:11},nav:{flexDirection:'row',backgroundColor:'#111111',borderTopWidth:1,borderColor:'#3A301B',paddingTop:8,paddingBottom:30,justifyContent:'space-around'},navItem:{alignItems:'center',flex:1},navIcon:{color:'#A99B7A',fontSize:18},navLabel:{color:'#A99B7A',fontSize:9,marginTop:3},navSel:{color:'#D4AF37',fontWeight:'900'}
+ root:{flex:1,backgroundColor:'#090909'},accountText:{color:'#F3E7C0',fontSize:12,marginVertical:8},header:{paddingHorizontal:18,paddingTop:10,paddingBottom:14,flexDirection:'row',justifyContent:'space-between',alignItems:'center',borderBottomWidth:1,borderColor:'#3A301B'},brand:{color:'#D4AF37',fontSize:13,fontWeight:'900',letterSpacing:2},muted:{color:'#B8A77A',fontSize:11},online:{flexDirection:'row',alignItems:'center',gap:6},dot:{width:7,height:7,borderRadius:5,backgroundColor:'#D4AF37'},content:{padding:16,paddingBottom:24},title:{color:'#F8FAFC',fontSize:25,fontWeight:'800',marginBottom:16},grid:{flexDirection:'row',flexWrap:'wrap',gap:9,marginBottom:14},card:{width:'48%',flexGrow:1,backgroundColor:'#171717',borderRadius:14,padding:13,minHeight:96,justifyContent:'space-between'},metric:{color:'#F8FAFC',fontSize:19,fontWeight:'800',marginTop:8},good:{color:'#D4AF37',fontSize:10,marginTop:4},section:{backgroundColor:'#171717',padding:14,borderRadius:14,marginBottom:12},sectionTitle:{color:'#F3E7C0',fontSize:14,fontWeight:'800',marginBottom:11},row:{flexDirection:'row',alignItems:'center',paddingVertical:10,borderTopWidth:1,borderColor:'#302817'},rowTitle:{color:'#F1F5F9',fontSize:12,fontWeight:'700',marginBottom:4},amount:{color:'#D4AF37',fontSize:12,fontWeight:'800',marginLeft:8},field:{marginBottom:11,flex:1},label:{color:'#C9B77D',fontSize:11,marginBottom:5},input:{backgroundColor:'#0D0D0D',borderWidth:1,borderColor:'#514321',borderRadius:9,color:'#F8FAFC',paddingHorizontal:11,paddingVertical:10,fontSize:13},two:{flexDirection:'row',gap:10},btn:{backgroundColor:'#B88A20',padding:13,borderRadius:10,alignItems:'center',marginTop:6},btn2:{backgroundColor:'#302817'},btnText:{color:'#FFF',fontWeight:'800',fontSize:12},chip:{paddingHorizontal:11,paddingVertical:9,backgroundColor:'#0D0D0D',borderRadius:18,marginRight:7,borderWidth:1,borderColor:'#302817',marginBottom:5},active:{backgroundColor:'#4A3A13',borderColor:'#D4AF37'},chipText:{color:'#F3E7C0',fontSize:11},nav:{flexDirection:'row',backgroundColor:'#111111',borderTopWidth:1,borderColor:'#3A301B',paddingTop:8,paddingBottom:30,justifyContent:'space-around'},navItem:{alignItems:'center',flex:1},navIcon:{color:'#A89050',fontSize:18},navLabel:{color:'#A89050',fontSize:9,marginTop:3},navSel:{color:'#D4AF37',fontWeight:'900'}
 });
